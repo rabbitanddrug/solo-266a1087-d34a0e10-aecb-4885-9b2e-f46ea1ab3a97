@@ -1,16 +1,27 @@
 """单线计件的状态机与业务操作。
 
-所有写操作（开班 / 报件 / 换班 / 撤销合并）都在同一把进程锁内完成
-“确定归班 -> 编码 -> 写 WAL -> fsync -> 回放进内存状态”，
-因此并发请求的归属严格等于 WAL 落盘顺序：
+写请求不会直接抢同一把锁，而是先进入“待落盘队列”，由唯一的写线程按调度
+策略逐笔完成“确定归班 -> 编码 -> 写 WAL -> fsync -> 回放进内存状态”，
+因此并发请求的归属严格等于 WAL 落盘顺序（也就是响应里的 ``seq`` / 回执序号）：
 
-- 报件时取当前 ``active`` 班号；若换班记录先落盘，报件归入新班，
-  若报件先落盘，则归入旧班。每笔 PIECE 只带一个 ``shift_no``，只计入一班。
+- **换班优先**：慢盘上一笔报件正在落盘、其余报件还在排队时，期间到达的
+  换班会排在“正在落盘那笔报件”之后的第一位。换班的回执序号紧接该报件，
+  不会被积压的报件队列拖住。
+- **报件不被饿死**：只要还有报件在等候，相邻两次换班的回执序号之间至少
+  会排入一笔报件。实现上，换班确认后若仍有报件排队，下一笔先放行报件，
+  再考虑下一笔换班。
+- 报件在真正落盘时才确定归班：取当时的 ``active`` 班号。若换班先于它的
+  回执序号落盘，报件归入新班；否则归入旧班。每笔 PIECE 只带一个
+  ``shift_no``，只计入一班。
 - 撤销“误开的换班”按“误开新班号”找到创建它的那条 CHANGE 分界，
   只把该分界两侧的班（前班 + 误开的班）做合并标记；其后的正常换班
   分界与其他班完全不动。
 - 合并本身不搬运、不重复累加件数：产量由 PIECE 事件按班汇总，
   MERGE 只是一条幂等的合并标记。重复撤销返回已有合并，不再写 WAL、不再加数。
+
+所有确认都发生在 ``os.write`` 全部写完并 ``fsync`` 之后；仍在排队、尚未确认的
+请求不会写入 WAL。进程被强退后用同一数据卷重启时，恢复只回放完整帧，
+因此已确认的记录保留原 ``seq``，各班产量按 WAL 里的原归属各计一次。
 
 崩溃半写由 :meth:`Store.debug_crash_half_undo` 模拟：把一笔 MERGE 帧
 只写一半到 WAL，随即 SIGKILL 本进程。重启恢复时半帧被截断，
@@ -25,12 +36,14 @@ import signal
 import threading
 import uuid
 from collections import deque
+from concurrent.futures import Future
 from datetime import datetime, timezone
 from typing import Any
 
 from .wal import RecoveryStats, WalLog, encode_frame
 
-
+# 等待队列里只允许放这么多未确认写请求；超过即拒绝（背压），避免无界堆积。
+DEFAULT_MAX_PENDING_WRITES = 4096
 class StoreError(Exception):
     status_code = 400
 
@@ -85,11 +98,13 @@ def fresh_state() -> dict[str, Any]:
 
 
 class Store:
-    def __init__(self, data_dir: str, *, fault_injection: bool = False):
+    def __init__(self, data_dir: str, *, fault_injection: bool = False,
+                 max_pending_writes: int = DEFAULT_MAX_PENDING_WRITES):
         self.data_dir = os.path.abspath(data_dir)
         os.makedirs(self.data_dir, exist_ok=True)
         self.wal_path = os.path.join(self.data_dir, "wal.log")
         self.fault_injection = bool(fault_injection)
+        self.max_pending_writes = max(1, int(max_pending_writes))
 
         self.lock = threading.RLock()
         self.wal = WalLog(self.wal_path)
@@ -103,6 +118,84 @@ class Store:
         self.write_log: deque[dict[str, Any]] = deque(maxlen=200)
         self.process_write_bytes = 0
         self.started_at = now_iso()
+
+        # ---- 单写线程与待落盘队列 ----
+        # 队列只保存“尚未确认”的请求；确认（fsync 成功）之前绝不写 WAL，
+        # 所以强退时它们不会留下半笔业务记录，重启后自然消失。
+        self._cond = threading.Condition(threading.Lock())
+        self._change_jobs: deque[tuple[Any, Future]] = deque()
+        self._report_jobs: deque[tuple[Any, Future]] = deque()
+        self._pending = 0          # 排队中 + 正在落盘的写请求数（背压用）
+        self._last_lane = "report"  # 最近一次真正落盘的是哪条队列
+        self._stopping = False
+        self._writer = threading.Thread(
+            target=self._writer_loop, name="piece-wal-writer", daemon=True)
+        self._writer.start()
+
+    # ------------------------------------------------------------------
+    # 单写调度：换班优先 + 换班之间至少一笔报件
+    # ------------------------------------------------------------------
+    def _enqueue(self, lane: str, fn) -> Any:
+        """入队一个写任务并等待单写线程完成，返回该任务的结果。"""
+        fut: Future = Future()
+        with self._cond:
+            if self._stopping:
+                raise StoreError("服务正在停止，写请求未受理")
+            if self._pending >= self.max_pending_writes:
+                raise Conflict(
+                    f"待落盘写请求已达上限 {self.max_pending_writes}，请稍后重试；"
+                    "这表示报件积压已超过背压阈值")
+            queue = self._change_jobs if lane == "change" else self._report_jobs
+            queue.append((fn, fut))
+            self._pending += 1
+            self._cond.notify()
+        return fut.result()
+
+    def _writer_loop(self) -> None:
+        while True:
+            with self._cond:
+                while not (self._change_jobs or self._report_jobs or self._stopping):
+                    self._cond.wait()
+                if not self._change_jobs and not self._report_jobs:
+                    # 已停止且队列排空。
+                    return
+                # 调度规则：
+                # 1) 上一笔是换班且仍有报件等候 -> 先放一笔报件（换班之间至少一笔报件）；
+                # 2) 否则换班优先：积压报件不会拖住换班，换班紧接正在落盘的那笔；
+                # 3) 只剩报件时按 FIFO 放行报件。
+                lane = "report"
+                if self._last_lane == "change" and self._report_jobs:
+                    fn, fut = self._report_jobs.popleft()
+                elif self._change_jobs:
+                    fn, fut = self._change_jobs.popleft()
+                    lane = "change"
+                else:
+                    fn, fut = self._report_jobs.popleft()
+            try:
+                with self.lock:
+                    result = fn()
+            except BaseException as exc:  # noqa: BLE001
+                # 校验失败等未落盘的任务不改变“上一笔落盘队列”，
+                # 以免把一次失败的换班误当成已确认换班。
+                with self._cond:
+                    self._pending -= 1
+                    self._cond.notify_all()
+                fut.set_exception(exc)
+            else:
+                with self._cond:
+                    self._pending -= 1
+                    self._last_lane = lane
+                    self._cond.notify_all()
+                fut.set_result(result)
+
+    def close(self) -> None:
+        """停止写线程并关闭 WAL（等待已入队任务确认完成）。"""
+        with self._cond:
+            self._stopping = True
+            self._cond.notify_all()
+        if self._writer.is_alive() and self._writer is not threading.current_thread():
+            self._writer.join(timeout=30)
+        self.wal.close()
 
     # ------------------------------------------------------------------
     # 内部：记录应用与追加
@@ -353,6 +446,14 @@ class Store:
 
     def _stats_unlocked(self) -> dict[str, Any]:
         last_bytes = self.write_log[-1]["bytes"] if self.write_log else 0
+        with self._cond:
+            scheduler = {
+                "pending_writes": self._pending,
+                "change_waiting": len(self._change_jobs),
+                "report_waiting": len(self._report_jobs),
+                "max_pending_writes": self.max_pending_writes,
+                "last_lane": self._last_lane,
+            }
         return {
             "ok": True,
             "service": "single-line-piece-wal",
@@ -367,6 +468,7 @@ class Store:
             "shift_count": len(self.state["shifts"]),
             "boundary_count": len(self.state["boundaries"]),
             "merge_count": len(self.state["merges"]),
+            "scheduler": scheduler,
             # 顶层字节别名，便于外部检查直接读取
             "bytes_written_last": last_bytes,
             "bytes_written_total": self.process_write_bytes,
@@ -393,9 +495,16 @@ class Store:
 
     # ------------------------------------------------------------------
     # 业务操作
+    #
+    # 公共方法只做参数校验并入队，真正的“分配 seq -> 写 WAL -> fsync -> 应用”
+    # 全部由唯一写线程在锁内执行。因此请求的回执序号就是它落盘的 WAL 序号，
+    # 排队中的请求不会提前占号。
     # ------------------------------------------------------------------
     def open_shift(self, shift_no: Any, note: Any = None) -> dict[str, Any]:
         no = validate_shift_no(shift_no)
+        return self._enqueue("change", lambda: self._do_open_shift(no, note))
+
+    def _do_open_shift(self, no: str, note: Any) -> dict[str, Any]:
         with self.lock:
             if self.state["shifts"]:
                 raise Conflict("线体已经开有班单；新增班号请使用「换班」")
@@ -417,7 +526,12 @@ class Store:
 
     def report(self, qty: Any, ref: Any = None) -> dict[str, Any]:
         q = validate_qty(qty)
+        return self._enqueue("report", lambda: self._do_report(q, ref))
+
+    def _do_report(self, q: int, ref: Any) -> dict[str, Any]:
         with self.lock:
+            # 归班在真正落盘前一刻确定：若换班的 CHANGE 已先落盘，这里看到新班；
+            # 否则仍归旧班。每笔 PIECE 只带一个 shift_no。
             target = self.state["active"]
             if not target:
                 raise Conflict("尚未开班：请先开第一张班单，再报件")
@@ -425,7 +539,7 @@ class Store:
                 "type": "PIECE",
                 "seq": self._next_seq(),
                 "ts": now_iso(),
-                "shift_no": target,  # 归班在锁内、按当前落盘状态确定
+                "shift_no": target,
                 "qty": q,
                 "ref": str(ref) if ref is not None else None,
             }
@@ -442,6 +556,9 @@ class Store:
 
     def change_shift(self, new_shift_no: Any, note: Any = None) -> dict[str, Any]:
         new_no = validate_shift_no(new_shift_no)
+        return self._enqueue("change", lambda: self._do_change_shift(new_no, note))
+
+    def _do_change_shift(self, new_no: str, note: Any) -> dict[str, Any]:
         with self.lock:
             frm = self.state["active"]
             if not frm:
@@ -471,6 +588,9 @@ class Store:
     def undo_accidental_change(self, target_shift_no: Any) -> dict[str, Any]:
         """按“误开的班号”撤销那次换班，只合并该分界两侧的班。幂等。"""
         target = validate_shift_no(target_shift_no)
+        return self._enqueue("change", lambda: self._do_undo(target))
+
+    def _do_undo(self, target: str) -> dict[str, Any]:
         with self.lock:
             if target not in self.state["shifts"]:
                 raise NotFound(f"查无此班号: {target}")

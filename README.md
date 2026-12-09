@@ -5,6 +5,12 @@
 所有写操作先写本地 WAL 并 `fsync`，**落盘才确认**；并发报数与换班严格按
 WAL 落盘顺序归班；撤销只合并误分界两侧的两张原班单，且幂等、可在半写崩溃后重做。
 
+写请求先进入单写队列，由唯一写线程按 **换班优先、换班之间至少一笔报件** 的调度
+逐笔落盘：慢盘上一笔报件正在 `fsync`、其余报件还在排队时，期间到达的换班紧接
+那笔在产报件确认（回执序号 = 该报件序号 + 1），不会被积压报件拖住；只要还有报件
+等候，相邻两次换班的回执序号之间至少排入一笔报件。排队中尚未确认的请求不写
+WAL，强退后自然消失；已确认的记录保留原序号与原班归属。
+
 ## 1. 场景与语义（与需求逐条对应）
 
 样例故事（`samples/reproduce.py` 自动造数并断言）：
@@ -79,12 +85,17 @@ python3 -m venv .venv && .venv/bin/pip install -r requirements.txt
 .venv/bin/python samples/reproduce.py local --workdir .sample-run
 ```
 
-核心语义核对（不依赖 Flask/pytest，系统 Python 也能跑，47 项断言）：
+核心语义核对（不依赖 Flask/pytest，系统 Python 也能跑，71 项断言）：
 
 ```bash
 python3 -I tests/check_core.py
 # CORE CHECKS PASSED
 ```
+
+覆盖内容包括：WAL/半写截断/幂等撤销/持久化/并发归班，以及新增的
+**慢盘换班优先**（一笔报件在写、其余排队时换班紧接那笔）、
+**相邻换班之间至少一笔报件**、以及**有请求排队时 SIGKILL 后挂原卷重启**
+（已确认换班/报件保留原序号，未确认排队请求不写 WAL，班单产量按原归属各计一次）。
 
 `samples/reproduce.py` 的分步阶段（供自定义编排）：
 
@@ -105,18 +116,18 @@ python3 samples/reproduce.py scenario-b-persist  --base-url http://127.0.0.1:800
 |---|---|---|---|
 | GET | `/` | — | 单页界面 |
 | GET | `/api/health` | — | 健康、PID、数据目录、WAL 大小、恢复读字节、故障注入开关 |
-| GET | `/api/stats` | — | 字节指标、恢复统计、最近写入流水 |
+| GET | `/api/stats` | — | 字节指标、恢复统计、最近写入流水、单写调度队列状态 |
 | GET | `/api/state` | — | 完整快照（班单/分界/合并/统计） |
 | GET | `/api/shifts` | — | 全部班单视图（含前/后班号、直接产量、合并产量） |
 | GET | `/api/shifts/<班号>` | — | 单个班单详情；班号为已合并的原单号时自动解析到合并结果 |
 | GET | `/api/merges` | — | 全部撤销合并记录 |
 | POST | `/api/open` | `{"shift_no":"S00","note":""}` | 开第一张班单（线体已有班单后请用换班） |
-| POST | `/api/report` | `{"qty":12,"ref":"可选备注"}` | 向**当前 active 班**报件；归班在 WAL 临界区内确定 |
+| POST | `/api/report` | `{"qty":12,"ref":"可选备注"}` | 报件，在真正落盘时按当前 active 班归班 |
 | POST | `/api/change`（别名 `/api/change-shift`） | `{"new_shift_no":"S02","note":""}` | 换班，新建唯一班号与分界 `from→to` |
 | POST | `/api/undo` | `{"shift_no":"S02"}` | 按**误开的新班号**撤销创建它的分界，幂等 |
 | POST | `/api/debug/crash-half-undo` | `{"shift_no":"T02"}` | 仅 `FAULT_INJECTION=1`：半写 MERGE 后 SIGKILL |
 
-写响应公共字段：`ok`、`seq`（WAL 序号）、`wal_bytes`（本次实际写入字节；幂等重复撤销为 `0`）、
+写响应公共字段：`ok`、`seq`（WAL 序号，也是该请求的回执序号）、`wal_bytes`（本次实际写入字节；幂等重复撤销为 `0`）、
 `fsync`（true/false）。错误响应：`{"ok":false,"error":{"code":"Conflict|NotFound|StoreError","message":...}}`
 ，状态码 400/404/409。
 
@@ -140,10 +151,17 @@ python3 samples/reproduce.py scenario-b-persist  --base-url http://127.0.0.1:800
 
 - **帧格式**（大端）：`magic "PWAL"(4) + body_len u32 + payload(JSON UTF-8) + crc32 u32`，
   `body_len = len(payload)+4`；CRC 覆盖 `magic+len+payload`。
-- **确认路径**：业务操作在进程内唯一锁内完成
+- **确认路径**：写请求（报件 / 换班 / 开班 / 撤销）先入队，由唯一的写线程按
+  “换班优先、换班之间至少一笔报件”调度，在进程内锁内逐笔完成
   `确定归班/目标 → 分配连续 seq → 编码帧 → os.write 循环写全 → os.fsync → 回放内存状态 → 返回字节数`。
-  因此「落盘顺序」就是锁内 `os.write` 的顺序；并发报件与换班不会交错出第二份归属，
-  每笔 `PIECE` 只携带一个 `shift_no`，只累加进一个班。
+  因此「落盘顺序」就是锁内 `os.write` 的顺序，也就是响应里的 `seq`（回执序号）；
+  并发报件与换班不会交错出第二份归属，每笔 `PIECE` 只携带一个 `shift_no`，只累加进一个班。
+  排队中的请求不预占 seq、不写 WAL，强退后重启不会出现“幽灵记录”。
+- **调度细节**：`_change_jobs` 与 `_report_jobs` 两条队列；写线程优先取换班队列，
+  但上一笔确认落盘的是换班且报件队列非空时，下一笔先放行报件——这样既有
+  “换班紧接在产报件”（积压报件不会拖住换班回执），又保证持续有报件等候时
+  “相邻换班之间至少一笔报件”。队列上限 `DEFAULT_MAX_PENDING_WRITES=4096`，
+  超出返回 `Conflict`（背压），避免无界堆积。
 - **记录类型**：`OPEN`（首班）、`CHANGE`（换班分界 `id/from/to`）、
   `PIECE`（`shift_no/qty`，不可变事件，产量按事件汇总）、`MERGE`（合并标记，幂等）。
   合并**不搬运件数**，合并产量 = 两侧 PIECE 事件之和，所以重复执行天然不会加数；
@@ -152,7 +170,9 @@ python3 samples/reproduce.py scenario-b-persist  --base-url http://127.0.0.1:800
   遇到第一个不完整/损坏帧即停止，把文件 `ftruncate` 到最后一个有效帧末尾并 `fsync`，
   然后按序 `apply` 全部有效记录。半笔撤销帧因此被丢弃，而它之前所有已 fsync 的记录都回放。
 - **重启语义**：WAL 是唯一事实源；进程重启（含容器 `restart`、SIGKILL 后重启）都从同一
-  `/data/wal.log` 恢复。已确认的 MERGE 是完整帧，重启后必然回放生效。
+  `/data/wal.log` 恢复。已确认的 MERGE 是完整帧，重启后必然回放生效。强退时还在排队、
+  尚未 `fsync` 的报件/换班不写 WAL，因此既不会丢失已确认记录，也不会产生半截业务帧；
+  已确认的换班与报件保留原 `seq`，各班产量按 WAL 中的原 `shift_no` 各计一次。
 - **字节统计**：`wal_bytes` 取 `os.write` 返回值累加（实际进入数据卷写入路径的字节，
   通常等于帧长）；`recovery.read_bytes` 取恢复时实际 `os.read` 字节累计；
   另记录 `valid_frames` 与 `tail_truncated_bytes`。
@@ -169,7 +189,7 @@ python3 samples/reproduce.py scenario-b-persist  --base-url http://127.0.0.1:800
 │   ├── __init__.py            # create_app 懒加载（核心模块可不依赖 Flask 导入）
 │   ├── __main__.py            # python -m app 启动（host/port/ DATA_DIR 环境变量）
 │   ├── wal.py                 # 帧编码/CRC、追加+fsync、恢复校验与半写截断、字节计数
-│   ├── store.py               # 状态机、归班/换班/幂等撤销、并发锁、半写强退注入
+│   ├── store.py               # 状态机、单写调度（换班优先/报件防饿死）、幂等撤销、半写强退注入
 │   ├── web.py                 # Flask 路由与 JSON 错误处理
 │   ├── templates/index.html   # 单页
 │   └── static/{styles.css,app.js}
@@ -178,20 +198,28 @@ python3 samples/reproduce.py scenario-b-persist  --base-url http://127.0.0.1:800
 │   ├── docker_demo.sh         # Compose 全流程样例（已在等价环境跑通）
 │   └── run_local.sh           # 无 Docker 时建 venv 跑 reproduce.py local
 └── tests/
-    └── check_core.py          # 47 项核心语义核对（WAL/半写/幂等/持久/并发）
+    └── check_core.py          # 71 项核心语义核对（WAL/半写/幂等/持久/并发/调度/强退）
 ```
 
-## 7. 交付前实际验证记录（本构建环境）
+## 7. 验证记录
+
+> 本轮改动（单写调度 / 换班优先 / 强退保留）在当前环境只重跑了核心核对：
+> `python3 -I tests/check_core.py` → **71 项 PASS**（含慢盘调度与 SIGKILL 后挂原卷重启）。
+> 当前环境未提供 pip/uv 与 Docker 守护进程，故下面 2–6 条的 Flask/Compose 结果
+> 来自此前交付环境的记录，本轮未重跑；有 Docker 的机器请执行
+> `./samples/docker_demo.sh` 做最终确认。
 
 构建沙箱为 Debian 12、Python 3.11.2，**没有安装 Docker/Containerd 且无 sudo**，
 因此无法在此真正 `docker build/up`；Dockerfile 与 compose 已做 YAML 解析与逐行核对，
 Compose 编排脚本用一个把 `compose up/restart/down` 映射为真实 Flask 进程+同一数据目录的
-`docker` 垫片**原样执行了 `samples/docker_demo.sh`，退出码 0**。以下均为真实执行结果：
+`docker` 垫片**原样执行了 `samples/docker_demo.sh`，退出码 0**。以下为历史执行结果：
 
-1. `python3 -I tests/check_core.py`（系统 Python，无 Flask）：**47 项核对全部 PASS**，
-   覆盖帧往返字节数、半 MERGE（85/170 字节）截断恢复、重启后两班仍在、42 件合计不少、
+1. `python3 -I tests/check_core.py`（系统 Python，无 Flask）：**71 项核对全部 PASS**，
+   覆盖帧往返字节数、半 MERGE 截断恢复、重启后两班仍在、42 件合计不少、
    撤销合并 25、双单号前班号/合并产量、他班照旧、重复撤销 0 写入、二次重启合并持久、
-   10 线程×20 报件 + 5 并发换班（200 笔/200 条目，重启后一致）、参数校验。
+   10 线程×20 报件 + 5 并发换班（200 笔/200 条目，重启后一致）、
+   慢盘换班优先（在产报件序号 + 1）、相邻换班间至少一笔报件、
+   有请求排队时 SIGKILL 后挂原卷重启（原序号/原归属、未确认请求不落 WAL）、参数校验。
 2. `/tmp/pie-venv`（uv 装 Flask 3.0.3）运行 `samples/reproduce.py local`：
    **29 + 4 + 17 + 5 = 55 项断言全部 PASS，`LOCAL SAMPLE DEMO OK`**；
    真实 `SIGKILL` 退出码 `-9`；半帧 98/197 字节被截断；首次重启恢复读 1210 字节/9 有效帧；
@@ -217,9 +245,10 @@ Compose 编排脚本用一个把 `compose up/restart/down` 映射为真实 Flask
   Compose/Dockerfile 逻辑与 `docker_demo.sh` 编排已用等价进程垫片和本机 Flask 全流程验证；
   在有 Docker 的机器上首次 `docker compose up --build` 会从 PyPI 安装 `Flask==3.0.3`
   （构建网络需可访问 PyPI 或配置镜像源）。
-- 应用使用 Flask 内置多线程开发服务器（单进程 + 进程内锁），满足本任务的单线、样例与
-  中小并发场景；若要多副本/多进程水平扩展，需要把 WAL 换成共享存储或加文件锁/外部队列，
-  当前架构假设「一个服务进程挂载一个数据卷」，这与 Docker Compose 单服务+命名卷一致。
+- 应用使用 Flask 内置多线程开发服务器（单进程 + 单写线程 + 进程内队列），满足本任务的
+  单线、样例与中小并发场景；若要多副本/多进程水平扩展，需要把 WAL 换成共享存储或加
+  文件锁/外部队列，当前架构假设「一个服务进程挂载一个数据卷」，这与 Docker Compose
+  单服务+命名卷一致。待落盘队列上限 4096，超出请求收到 409 背压错误。
 - 故障注入接口仅在 `FAULT_INJECTION=1` 时注册可用；生产部署不要开启该变量。
 - 未做用户认证/权限与多产线隔离；需求只涉及单线。
 - 时间戳为 UTC ISO-8601，页面按浏览器本地时区显示；班号为字符串、唯一、最长 40 字符。

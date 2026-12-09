@@ -17,10 +17,12 @@
 
 from __future__ import annotations
 
+import multiprocessing as mp
 import os
 import sys
 import tempfile
 import threading
+import time
 import traceback
 
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -228,6 +230,171 @@ def test_concurrency(tmp: str) -> None:
     reloaded.wal.close()
 
 
+def test_scheduler_priority(tmp: str) -> None:
+    section("3b. 慢盘调度：换班紧接在产报件，且相邻换班之间至少一笔报件")
+
+    # 通过替换 WAL 的 append_frame 模拟“慢盘”：第一笔报件落盘时卡住，
+    # 让其余报件排队，再到达一次换班。核对换班的回执序号紧接那笔在产报件。
+    data_dir = os.path.join(tmp, "sched1")
+    store = Store(data_dir, fault_injection=True)
+    store.open_shift("W0")
+
+    started = threading.Event()
+    release = threading.Event()
+    original_append = store.wal.append_frame
+
+    def slow_first_piece(frame: bytes, *, fsync: bool = True) -> int:
+        if not started.is_set():
+            started.set()
+            release.wait(timeout=30)
+        return original_append(frame, fsync=fsync)
+
+    store.wal.append_frame = slow_first_piece  # type: ignore[assignment]
+
+    results: dict[str, int] = {}
+    errors: list[BaseException] = []
+
+    def call(name: str, fn) -> None:
+        try:
+            results[name] = fn()["seq"]
+        except BaseException as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    in_flight = threading.Thread(target=call, args=("in_progress", lambda: store.report(1)))
+    in_flight.start()
+    check(started.wait(timeout=10), "第一笔报件已进入落盘（模拟慢盘写入中）")
+
+    # 此时其余报件先后进入队列；它们都在同一笔报件落盘之后排队。
+    backlog: list[threading.Thread] = []
+    for i in range(6):
+        t = threading.Thread(target=call, args=(f"backlog{i}", lambda: store.report(1)))
+        t.start()
+        backlog.append(t)
+        time.sleep(0.01)
+    time.sleep(0.15)  # 让积压报件稳定排到队首之后再点换班
+
+    change = threading.Thread(target=call, args=("change", lambda: store.change_shift("W1")))
+    change.start()
+    time.sleep(0.15)
+
+    release.set()
+    for t in [in_flight, change] + backlog:
+        t.join(timeout=60)
+
+    check(not errors, f"调度场景无请求异常（{len(errors)} 个错误）")
+    check(results["change"] == results["in_progress"] + 1,
+          f"换班回执序号 {results['change']} 紧接在产报件 {results['in_progress']}"
+          f"（中间未插入积压报件）")
+    for i in range(6):
+        check(results[f"backlog{i}"] > results["change"],
+              f"积压报件 backlog{i} 的回执序号 {results[f'backlog{i}']} "
+              f"在换班 {results['change']} 之后")
+    check(store.state["active"] == "W1", "换班落盘后当前班为 W1")
+    check(sum(len(s["pieces"]) for s in store.state["shifts"].values()) == 7,
+          "7 笔报件一笔不少，且都按落盘顺序归班")
+    check(store.shift_view("W0")["own_output"] == 1,
+          "换班前落盘的那笔报件归入 W0（其后的积压报件归 W1）")
+    check(store.shift_view("W1")["own_output"] == 6, "换班后的 6 笔积压报件归入 W1")
+    store.close()
+
+    # 持续有报件等候时，相邻两次换班的回执序号之间至少一笔报件。
+    data_dir2 = os.path.join(tmp, "sched2")
+    store2 = Store(data_dir2)
+    store2.open_shift("X0")
+    order: list[str] = []
+    order_lock = threading.Lock()
+
+    def record(kind: str, fn) -> None:
+        seq = fn()["seq"]
+        with order_lock:
+            order.append(f"{kind}:{seq}")
+
+    holders: list[threading.Thread] = []
+    for i in range(3):
+        for _ in range(4):
+            t = threading.Thread(target=record, args=(f"R{i}", lambda: store2.report(1)))
+            t.start()
+            holders.append(t)
+        t = threading.Thread(target=record,
+                             args=(f"C{i}", lambda i=i: store2.change_shift(f"X{i + 1}")))
+        t.start()
+        holders.append(t)
+        time.sleep(0.02)
+    for t in holders:
+        t.join(timeout=60)
+
+    change_seqs = [int(item.split(":")[1]) for item in order if item.startswith("C")]
+    check(len(change_seqs) == 3, f"3 次换班均落盘（实际 {len(change_seqs)}）")
+    gaps_ok = all(b - a >= 2 for a, b in zip(change_seqs, change_seqs[1:]))
+    check(gaps_ok, f"相邻换班序号 {change_seqs} 之间至少一笔报件（差值 >= 2）")
+    store2.close()
+
+
+def test_kill_with_waiting_requests(tmp: str) -> None:
+    section("3c. 有请求排队时强退，挂原卷重启：已确认记录保留原序号与原归属")
+
+    data_dir = os.path.join(tmp, "kill")
+    store = Store(data_dir)
+    store.open_shift("K0")
+    store.report(2, ref="confirmed-before-kill")
+    store.change_shift("K1", note="已确认换班")
+    store.report(3)
+    confirmed = {
+        rec["seq"]: rec for rec in store.recovery.records
+    } | {w["seq"]: w for w in store.write_log}
+    seq_before = store.state["seq"]
+    wal_size_before = store.wal.file_size()
+    store.close()
+
+    # 子进程模拟“还有请求在等”时被强退：它持有同一数据卷，提交若干写请求后自杀。
+    ctx = mp.get_context("fork")  # Linux：子进程直接继承，无需 pickle 本地函数
+    q = ctx.Queue()
+
+    def victim(data_dir: str, q) -> None:  # pragma: no cover - 子进程
+        import os as _os
+        import signal as _signal
+        import threading as _threading
+
+        from app.store import Store as InnerStore
+        s = InnerStore(data_dir)
+        s.report(99)  # 已确认、必须保留
+
+        # 之后模拟慢盘：写入被卡住，后续请求只能排队，尚未得到确认。
+        stall = _threading.Event()
+        s.wal.append_frame = lambda frame, *, fsync=True: stall.wait(timeout=60)  # type: ignore[assignment]
+        for _ in range(3):
+            _threading.Thread(target=lambda: s.report(77), daemon=True).start()
+        _threading.Event().wait(0.3)  # 确认排队请求都已进入队列
+        _os.kill(_os.getpid(), _signal.SIGKILL)
+
+    proc = ctx.Process(target=victim, args=(data_dir, q))
+    proc.start()
+    proc.join(timeout=30)
+    check(proc.exitcode == -9, f"子进程被 SIGKILL 强退（退出码 {proc.exitcode}）")
+
+    restarted = Store(data_dir)
+    check(restarted.state["seq"] >= seq_before + 1,
+          f"重启后序号 {restarted.state['seq']} 包含强退前已确认的记录")
+    restored_seqs = [r["seq"] for r in restarted.recovery.records]
+    check(restored_seqs == list(range(1, len(restored_seqs) + 1)),
+          f"恢复出的已确认记录保留原连续序号 {restored_seqs}")
+    check(all(rec["type"] not in ("PIECE",)
+              or rec["qty"] != 77 for rec in restarted.recovery.records),
+          "未确认的排队报件未写入 WAL（重启后不存在 qty=77 的记录）")
+    check(restarted.wal.file_size() >= wal_size_before,
+          "WAL 中已确认记录未被丢弃")
+    check(restarted.shift_view("K0")["own_output"] == 2,
+          "强退后 K0 产量仍为 2（原归属各计一次）")
+    check(restarted.shift_view("K1")["own_output"] == 3 + 99,
+          "强退后 K1 产量 = 已确认 3 + 子进程确认的 99（未确认排队请求不计入）")
+    total = sum(v["own_output"] for v in restarted.list_shifts())
+    check(total == 2 + 3 + 99,
+          f"重启后总产量 {total}，已确认的换班与报件各计一次、无重复无丢失")
+    check(restarted.shift_view("K0")["next_shift_no"] == "K1",
+          "已确认的换班分界 K0→K1 保留原序号与归属")
+    restarted.close()
+
+
 def test_validation(tmp: str) -> None:
     section("4. 入参与撤销目标校验")
     store = Store(os.path.join(tmp, "val"))
@@ -263,6 +430,8 @@ def main() -> int:
         test_wal_roundtrip(tmp)
         test_half_write_crash_and_undo(tmp)
         test_concurrency(tmp)
+        test_scheduler_priority(tmp)
+        test_kill_with_waiting_requests(tmp)
         test_validation(tmp)
     except Exception:  # noqa: BLE001
         print("\n核心核对脚本自身异常：")

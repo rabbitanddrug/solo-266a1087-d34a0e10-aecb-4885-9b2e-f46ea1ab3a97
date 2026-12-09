@@ -126,36 +126,45 @@ def phase_a(c: Client, r: Reporter) -> None:
     r.line("造数：S00(更早正常班,10) → 正常换班 S01 → 报 12+8=20")
     r.line("      → 【误点换班】S02 → 报 5 → 【之后正常换班】S03 → 报 7")
 
-    resp = c.post("/api/open", {"shift_no": "S00", "note": "更早的正常班"})
+    seqs: list[int] = []
+
+    def note(resp: dict) -> dict:
+        seqs.append(resp["seq"])
+        return resp
+
+    resp = note(c.post("/api/open", {"shift_no": "S00", "note": "更早的正常班"}))
     r.check(resp.get("ok") and resp["wal_bytes"] > 0, f"开首班 S00 已落盘：{bytes_note(resp)}")
 
-    resp = c.post("/api/report", {"qty": 10, "ref": "base-shift"})
+    resp = note(c.post("/api/report", {"qty": 10, "ref": "base-shift"}))
     r.check(resp["shift_no"] == "S00" and resp["wal_bytes"] > 0,
             f"报件 10 归班 {resp['shift_no']}：{bytes_note(resp)}")
 
-    resp = c.post("/api/change", {"new_shift_no": "S01", "note": "正常换班"})
+    resp = note(c.post("/api/change", {"new_shift_no": "S01", "note": "正常换班"}))
     r.check(resp["from_shift"] == "S00" and resp["to_shift"] == "S01",
             f"正常换班 S00→S01：{bytes_note(resp)}")
 
-    resp = c.post("/api/report", {"qty": 12})
+    resp = note(c.post("/api/report", {"qty": 12}))
     r.check(resp["shift_no"] == "S01", f"报件 12 按落盘顺序归入 {resp['shift_no']}：{bytes_note(resp)}")
-    resp = c.post("/api/report", {"qty": 8})
+    resp = note(c.post("/api/report", {"qty": 8}))
     r.check(resp["shift_no"] == "S01" and resp["shift_own_output"] == 20,
             f"报件 8 后 S01 直接产量 {resp['shift_own_output']}：{bytes_note(resp)}")
 
-    resp = c.post("/api/change", {"new_shift_no": "S02", "note": "值班员误点换班"})
+    resp = note(c.post("/api/change", {"new_shift_no": "S02", "note": "值班员误点换班"}))
     r.check(resp["from_shift"] == "S01" and resp["to_shift"] == "S02",
             f"【误开】换班 S01→S02，分界 {resp['boundary_id']}：{bytes_note(resp)}")
 
-    resp = c.post("/api/report", {"qty": 5})
+    resp = note(c.post("/api/report", {"qty": 5}))
     r.check(resp["shift_no"] == "S02", f"误开后报件 5 归入新班 S02：{bytes_note(resp)}")
 
-    resp = c.post("/api/change", {"new_shift_no": "S03", "note": "之后的正常换班"})
+    resp = note(c.post("/api/change", {"new_shift_no": "S03", "note": "之后的正常换班"}))
     r.check(resp["from_shift"] == "S02" and resp["to_shift"] == "S03",
             f"之后正常换班 S02→S03（不影响待撤销分界）：{bytes_note(resp)}")
 
-    resp = c.post("/api/report", {"qty": 7})
+    resp = note(c.post("/api/report", {"qty": 7}))
     r.check(resp["shift_no"] == "S03", f"报件 7 归入当前班 S03：{bytes_note(resp)}")
+
+    r.check(seqs == list(range(1, 10)),
+            f"九笔写请求的回执序号连续 {seqs}（即 WAL 落盘序号）")
 
     q01 = c.get("/api/shifts/S01")["shift"]
     q02 = c.get("/api/shifts/S02")["shift"]
@@ -187,6 +196,12 @@ def phase_a(c: Client, r: Reporter) -> None:
     r.check(q00["合并后产量"] == 10, f"更早班 S00 产量照旧 = {q00['合并后产量']}（应 10）")
     r.check(q03["合并后产量"] == 7, f"之后正常班 S03 产量照旧 = {q03['合并后产量']}（应 7）")
     r.check(c.get("/api/stats")["active"] == "S03", "当前班仍是 S03，产线未被撤销操作打断")
+
+    print("\n  -- 回执序号 / 单写调度状态 --")
+    sched = c.get("/api/stats")
+    r.check(sched["seq"] == 10,
+            f"场景 A 已确认 10 条记录（seq={sched['seq']}，每笔回执序号即落盘序号）")
+    r.check(isinstance(sched.get("scheduler"), dict), "统计接口暴露单写调度队列状态")
 
     print("\n  -- 重复撤销 S02（模拟值班员重复点击）--")
     again = c.post("/api/undo", {"shift_no": "S02"})
